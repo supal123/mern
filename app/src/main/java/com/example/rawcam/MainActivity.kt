@@ -151,7 +151,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 session = s
                 repeat(false)
                 recordButton.isEnabled = true
-                status.text = "RAW ${rawSize.width} x ${rawSize.height}"
+                status.text = "v0.2  RAW ${rawSize.width} x ${rawSize.height}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) = show("This phone refused preview + RAW together.")
         }, Handler(Looper.getMainLooper()))
@@ -243,7 +243,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("Save failed: ${e.message}")
+                show("v0.2  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -260,9 +260,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("cannot create file")
         try {
             contentResolver.openOutputStream(uri)!!.use { out ->
-                val creator = if (useOwnWriter) null else try {
+                val creator = if (useOwnWriter || chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) == null) null else try {
                     DngCreator(chars, result)
-                } catch (e: IllegalArgumentException) {
+                } catch (e: RuntimeException) {
                     useOwnWriter = true
                     null
                 }
@@ -279,7 +279,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.2  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
