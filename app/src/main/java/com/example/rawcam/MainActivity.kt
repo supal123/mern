@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val MAX_IMAGES = 10
+private const val WRITERS = 3
 private const val MIN_FREE_BYTES = 1_000_000_000L
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
@@ -29,6 +30,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var status: TextView
     private lateinit var recordButton: Button
     private lateinit var fpsButton: Button
+    private lateinit var sizeButton: Button
+    @Volatile private var half = true
+    private var frameNumber = 0 // camera thread only
 
     private lateinit var manager: CameraManager
     private lateinit var chars: CameraCharacteristics
@@ -37,7 +41,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private val cameraThread = HandlerThread("camera").apply { start() }
     private val camera = Handler(cameraThread.looper)
-    private var writer = Executors.newSingleThreadExecutor()
+    private var writer = Executors.newFixedThreadPool(WRITERS)
 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -58,7 +62,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val saved = AtomicInteger()
     private val dropped = AtomicInteger()
     @Volatile private var firstSaved = 0L
-    private var useOwnWriter = false // touched only on the writer thread
+    @Volatile private var useOwnWriter = false
     @Volatile private var lastSaved = 0L
 
     override fun onCreate(state: Bundle?) {
@@ -71,7 +75,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         status = TextView(this).apply { setTextColor(Color.WHITE); setShadowLayer(4f, 0f, 0f, Color.BLACK); setPadding(32, 24, 32, 24) }
         recordButton = Button(this).apply { text = "REC"; isEnabled = false; setOnClickListener { toggle() } }
         fpsButton = Button(this).apply { text = "$fps fps"; setOnClickListener { cycleFps() } }
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(fpsButton); addView(recordButton) }
+        sizeButton = Button(this).apply { text = "HALF"; setOnClickListener { half = !half; text = if (half) "HALF" else "FULL" } }
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(sizeButton); addView(fpsButton); addView(recordButton) }
         root.addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
         root.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END))
@@ -126,7 +131,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun openCamera() {
         if (device != null || reader != null) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
-        if (writer.isShutdown) writer = Executors.newSingleThreadExecutor()
+        if (writer.isShutdown) writer = Executors.newFixedThreadPool(WRITERS)
         held.set(0)
         reader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, MAX_IMAGES).apply {
             setOnImageAvailableListener({ onImage(it) }, camera)
@@ -151,7 +156,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 session = s
                 repeat(false)
                 recordButton.isEnabled = true
-                status.text = "v0.2  RAW ${rawSize.width} x ${rawSize.height}"
+                status.text = "v0.3  RAW ${rawSize.width} x ${rawSize.height}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) = show("This phone refused preview + RAW together.")
         }, Handler(Looper.getMainLooper()))
@@ -164,6 +169,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (withRaw) request.addTarget(reader!!.surface)
         request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         request.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+        if (withRaw && fps >= 24) {
+            chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.filter { it.lower >= fps }?.minByOrNull { it.upper }
+                ?.let { request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        }
         session?.setRepeatingRequest(request.build(), object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                 val time = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
@@ -179,13 +189,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (recordButton.text.toString() == "REC") {
             recordButton.text = "STOP"
             fpsButton.isEnabled = false
+            sizeButton.isEnabled = false
             @Suppress("DEPRECATION")
             val degrees = when (windowManager.defaultDisplay.rotation) { Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0 }
             val turn = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)!! - degrees + 360) % 360
             camera.post {
                 dngRotation = when (turn) { 90 -> ExifInterface.ORIENTATION_ROTATE_90; 180 -> ExifInterface.ORIENTATION_ROTATE_180; 270 -> ExifInterface.ORIENTATION_ROTATE_270; else -> ExifInterface.ORIENTATION_NORMAL }
                 clip = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                saved.set(0); dropped.set(0); firstSaved = 0; lastSaved = 0; nextDue = 0
+                saved.set(0); dropped.set(0); firstSaved = 0; lastSaved = 0; nextDue = 0; frameNumber = 0
                 recording = true
                 repeat(true)
             }
@@ -195,6 +206,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun stopRecording() {
         recordButton.text = "REC"
         fpsButton.isEnabled = true
+        sizeButton.isEnabled = true
         camera.post {
             if (!recording) return@post
             recording = false
@@ -230,20 +242,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val result = results.remove(time)!!
         val folder = clip
         val rotation = dngRotation
+        val number = ++frameNumber
+        val binned = half
         writer.execute {
             try {
                 if (saved.get() % 10 == 0 && StatFs(Environment.getExternalStorageDirectory().path).availableBytes < MIN_FREE_BYTES) {
                     runOnUiThread { stopRecording(); status.text = "Stopped: under 1 GB free" }
                     return@execute
                 }
-                save(image, result, folder, rotation)
-                if (firstSaved == 0L) firstSaved = time
-                lastSaved = time
+                save(image, result, folder, rotation, number, binned)
+                synchronized(saved) {
+                    if (firstSaved == 0L || time < firstSaved) firstSaved = time
+                    if (time > lastSaved) lastSaved = time
+                }
                 saved.incrementAndGet()
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.2  Save failed: ${e.message}")
+                show("v0.3  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -251,23 +267,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun save(image: Image, result: TotalCaptureResult, folder: String, rotation: Int) {
+    private fun save(image: Image, result: TotalCaptureResult, folder: String, rotation: Int, number: Int, binned: Boolean) {
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, String.format(Locale.US, "frame_%06d.dng", saved.get() + 1))
+            put(MediaStore.MediaColumns.DISPLAY_NAME, String.format(Locale.US, "frame_%06d.dng", number))
             put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/RawCam/$folder")
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("cannot create file")
         try {
             contentResolver.openOutputStream(uri)!!.use { out ->
-                val creator = if (useOwnWriter || chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) == null) null else try {
+                val creator = if (binned || useOwnWriter || chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) == null) null else try {
                     DngCreator(chars, result)
                 } catch (e: RuntimeException) {
                     useOwnWriter = true
                     null
                 }
                 if (creator != null) creator.use { it.setOrientation(rotation); it.writeImage(out, image) }
-                else out.buffered(1 shl 20).let { SimpleDng.write(it, image, chars, result, rotation); it.flush() }
+                else out.buffered(1 shl 20).let { SimpleDng.write(it, image, chars, result, rotation, binned); it.flush() }
             }
         } catch (e: Exception) {
             contentResolver.delete(uri, null, null)
@@ -279,14 +295,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.2  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.3  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
 
     private fun closeCamera() {
         if (reader == null) return
-        recordButton.text = "REC"; recordButton.isEnabled = false; fpsButton.isEnabled = true
+        recordButton.text = "REC"; recordButton.isEnabled = false; fpsButton.isEnabled = true; sizeButton.isEnabled = true
         session?.close(); session = null
         device?.close(); device = null
         val old = reader!!

@@ -27,9 +27,10 @@ object SimpleDng {
     private fun rationals(id: Int, type: Int, v: DoubleArray) = Tag(id, type, v.size,
         buffer(v.size * 8).apply { v.forEach { putInt(Math.round(it * 10000).toInt()); putInt(10000) } }.array())
 
-    fun write(out: OutputStream, image: Image, chars: CameraCharacteristics, result: TotalCaptureResult, orientation: Int) {
-        val width = image.width
-        val height = image.height
+    fun write(out: OutputStream, image: Image, chars: CameraCharacteristics, result: TotalCaptureResult, orientation: Int, half: Boolean) {
+        // Half size keeps the Bayer pattern: each output pixel averages 4 input pixels of its own colour.
+        val width = if (half) image.width / 4 * 2 else image.width
+        val height = if (half) image.height / 4 * 2 else image.height
         val cfa = when (chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)) {
             1 -> intArrayOf(1, 0, 2, 1) // GRBG
             2 -> intArrayOf(1, 2, 0, 1) // GBRG
@@ -89,11 +90,36 @@ object SimpleDng {
         out.write(header.array())
 
         val plane = image.planes[0]
-        val pixels = plane.buffer
+        if (half) writeBinned(out, plane, image.width, width, height) else {
+            val pixels = plane.buffer
+            val row = ByteArray(width * 2)
+            for (y in 0 until height) {
+                pixels.position(y * plane.rowStride)
+                pixels.get(row)
+                out.write(row)
+            }
+        }
+    }
+
+    private fun writeBinned(out: OutputStream, plane: Image.Plane, inWidth: Int, width: Int, height: Int) {
+        val pixels = plane.buffer.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
+        val stride = plane.rowStride / 2
+        val top = ShortArray(inWidth)
+        val bottom = ShortArray(inWidth)
         val row = ByteArray(width * 2)
         for (y in 0 until height) {
-            pixels.position(y * plane.rowStride)
-            pixels.get(row)
+            val source = y / 2 * 4 + y % 2
+            pixels.position(source * stride)
+            pixels.get(top)
+            pixels.position((source + 2) * stride)
+            pixels.get(bottom)
+            for (x in 0 until width) {
+                val i = x / 2 * 4 + x % 2
+                val value = ((top[i].toInt() and 0xFFFF) + (top[i + 2].toInt() and 0xFFFF) +
+                    (bottom[i].toInt() and 0xFFFF) + (bottom[i + 2].toInt() and 0xFFFF) + 2) shr 2
+                row[x * 2] = value.toByte()
+                row[x * 2 + 1] = (value shr 8).toByte()
+            }
             out.write(row)
         }
     }
