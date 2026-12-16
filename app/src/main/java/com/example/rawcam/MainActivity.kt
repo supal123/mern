@@ -58,6 +58,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val saved = AtomicInteger()
     private val dropped = AtomicInteger()
     @Volatile private var firstSaved = 0L
+    private var useOwnWriter = false // touched only on the writer thread
     @Volatile private var lastSaved = 0L
 
     override fun onCreate(state: Bundle?) {
@@ -259,7 +260,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("cannot create file")
         try {
             contentResolver.openOutputStream(uri)!!.use { out ->
-                DngCreator(chars, result).use { it.setOrientation(rotation); it.writeImage(out, image) }
+                val creator = if (useOwnWriter) null else try {
+                    DngCreator(chars, result)
+                } catch (e: IllegalArgumentException) {
+                    useOwnWriter = true
+                    null
+                }
+                if (creator != null) creator.use { it.setOrientation(rotation); it.writeImage(out, image) }
+                else out.buffered(1 shl 20).let { SimpleDng.write(it, image, chars, result, rotation); it.flush() }
             }
         } catch (e: Exception) {
             contentResolver.delete(uri, null, null)
