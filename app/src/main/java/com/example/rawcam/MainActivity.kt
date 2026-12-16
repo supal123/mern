@@ -34,6 +34,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var mode = Mode.HALF
     private lateinit var frameBox: View
     private var frameNumber = 0 // camera thread only
+    private var audio: AudioClip? = null // main thread only
+    private var times = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
     private lateinit var manager: CameraManager
     private lateinit var chars: CameraCharacteristics
@@ -100,9 +102,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         preview.holder.setFixedSize(size.width, size.height)
         preview.holder.addCallback(this)
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
-        }
+        val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isNotEmpty()) requestPermissions(needed.toTypedArray(), 1)
     }
 
     private fun findRawCamera(): Boolean {
@@ -171,7 +173,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 session = s
                 repeat(false)
                 recordButton.isEnabled = true
-                status.text = "v0.4  RAW ${rawSize.width} x ${rawSize.height}"
+                status.text = "v0.5  RAW ${rawSize.width} x ${rawSize.height}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) = show("This phone refused preview + RAW together.")
         }, Handler(Looper.getMainLooper()))
@@ -208,9 +210,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             @Suppress("DEPRECATION")
             val degrees = when (windowManager.defaultDisplay.rotation) { Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0 }
             val turn = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)!! - degrees + 360) % 360
+            val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            audio = if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                runCatching { AudioClip(this, name) }.getOrNull() else null
             camera.post {
+                times = java.util.concurrent.ConcurrentHashMap()
                 dngRotation = when (turn) { 90 -> ExifInterface.ORIENTATION_ROTATE_90; 180 -> ExifInterface.ORIENTATION_ROTATE_180; 270 -> ExifInterface.ORIENTATION_ROTATE_270; else -> ExifInterface.ORIENTATION_NORMAL }
-                clip = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                clip = name
                 saved.set(0); dropped.set(0); firstSaved = 0; lastSaved = 0; nextDue = 0; frameNumber = 0
                 recording = true
                 repeat(true)
@@ -222,12 +228,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         recordButton.text = "REC"
         fpsButton.isEnabled = true
         sizeButton.isEnabled = true
+        audio?.stop(); audio = null
         camera.post {
             if (!recording) return@post
             recording = false
+            saveTimesLater()
             discardPending()
             repeat(false)
         }
+    }
+
+    private fun saveTimesLater() {
+        val name = clip
+        val saved = times
+        // Give the writers time to finish the frames already queued.
+        camera.postDelayed({ saveFrameTimes(applicationContext, name, saved) }, 3000)
     }
 
     private fun discardPending() {
@@ -259,6 +274,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val rotation = dngRotation
         val number = ++frameNumber
         val chosen = mode
+        val clipTimes = times
         writer.execute {
             try {
                 if (saved.get() % 10 == 0 && StatFs(Environment.getExternalStorageDirectory().path).availableBytes < MIN_FREE_BYTES) {
@@ -266,6 +282,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     return@execute
                 }
                 save(image, result, folder, rotation, number, chosen)
+                clipTimes[number] = time
                 synchronized(saved) {
                     if (firstSaved == 0L || time < firstSaved) firstSaved = time
                     if (time > lastSaved) lastSaved = time
@@ -274,7 +291,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.4  Save failed: ${e.message}")
+                show("v0.5  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -311,7 +328,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.4  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.5  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
@@ -323,7 +340,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         device?.close(); device = null
         val old = reader!!
         reader = null
-        camera.post { recording = false; discardPending() }
+        audio?.stop(); audio = null
+        camera.post { if (recording) saveTimesLater(); recording = false; discardPending() }
         // Let queued frames finish before their buffers are freed.
         val done = java.util.concurrent.CountDownLatch(1)
         camera.post { writer.shutdown(); done.countDown() }
