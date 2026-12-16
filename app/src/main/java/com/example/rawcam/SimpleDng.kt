@@ -9,6 +9,23 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+/** Output size made by averaging `factor` x `factor` same-colour pixels, centred on the sensor. */
+class Window(val factor: Int, val width: Int, val height: Int)
+
+enum class Mode(val label: String, private val targetWidth: Int, private val targetHeight: Int) {
+    HALF("HALF", 0, 0), WIDE("16:9 1080p", 1920, 1080), SQUARE("1:1 1080", 1080, 1080), FULL("FULL", 0, 0);
+
+    /** Null means the untouched full frame. */
+    fun window(rawWidth: Int, rawHeight: Int): Window? = when (this) {
+        FULL -> null
+        HALF -> Window(2, rawWidth / 4 * 2, rawHeight / 4 * 2)
+        else -> {
+            val factor = maxOf(1, minOf(rawWidth / targetWidth, rawHeight / targetHeight))
+            Window(factor, minOf(targetWidth, rawWidth / 2 * 2), minOf(targetHeight, rawHeight / 2 * 2))
+        }
+    }
+}
+
 /** Minimal uncompressed DNG writer for phones whose metadata Android's DngCreator rejects. */
 object SimpleDng {
     private const val BYTE = 1
@@ -27,10 +44,9 @@ object SimpleDng {
     private fun rationals(id: Int, type: Int, v: DoubleArray) = Tag(id, type, v.size,
         buffer(v.size * 8).apply { v.forEach { putInt(Math.round(it * 10000).toInt()); putInt(10000) } }.array())
 
-    fun write(out: OutputStream, image: Image, chars: CameraCharacteristics, result: TotalCaptureResult, orientation: Int, half: Boolean) {
-        // Half size keeps the Bayer pattern: each output pixel averages 4 input pixels of its own colour.
-        val width = if (half) image.width / 4 * 2 else image.width
-        val height = if (half) image.height / 4 * 2 else image.height
+    fun write(out: OutputStream, image: Image, chars: CameraCharacteristics, result: TotalCaptureResult, orientation: Int, window: Window?) {
+        val width = window?.width ?: image.width
+        val height = window?.height ?: image.height
         val cfa = when (chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)) {
             1 -> intArrayOf(1, 0, 2, 1) // GRBG
             2 -> intArrayOf(1, 2, 0, 1) // GBRG
@@ -90,7 +106,7 @@ object SimpleDng {
         out.write(header.array())
 
         val plane = image.planes[0]
-        if (half) writeBinned(out, plane, image.width, width, height) else {
+        if (window != null) writeBinned(out, plane, image.width, image.height, window) else {
             val pixels = plane.buffer
             val row = ByteArray(width * 2)
             for (y in 0 until height) {
@@ -101,22 +117,26 @@ object SimpleDng {
         }
     }
 
-    private fun writeBinned(out: OutputStream, plane: Image.Plane, inWidth: Int, width: Int, height: Int) {
+    private fun writeBinned(out: OutputStream, plane: Image.Plane, inWidth: Int, inHeight: Int, window: Window) {
         val pixels = plane.buffer.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
         val stride = plane.rowStride / 2
-        val top = ShortArray(inWidth)
-        val bottom = ShortArray(inWidth)
-        val row = ByteArray(width * 2)
-        for (y in 0 until height) {
-            val source = y / 2 * 4 + y % 2
-            pixels.position(source * stride)
-            pixels.get(top)
-            pixels.position((source + 2) * stride)
-            pixels.get(bottom)
-            for (x in 0 until width) {
-                val i = x / 2 * 4 + x % 2
-                val value = ((top[i].toInt() and 0xFFFF) + (top[i + 2].toInt() and 0xFFFF) +
-                    (bottom[i].toInt() and 0xFFFF) + (bottom[i + 2].toInt() and 0xFFFF) + 2) shr 2
+        val n = window.factor
+        // Even offsets keep the Bayer pattern in phase.
+        val left = (inWidth - window.width * n) / 4 * 2
+        val top = (inHeight - window.height * n) / 4 * 2
+        val rows = Array(n) { ShortArray(inWidth) }
+        val row = ByteArray(window.width * 2)
+        for (y in 0 until window.height) {
+            val source = top + y / 2 * 2 * n + y % 2
+            for (j in 0 until n) {
+                pixels.position((source + 2 * j) * stride)
+                pixels.get(rows[j])
+            }
+            for (x in 0 until window.width) {
+                val first = left + x / 2 * 2 * n + x % 2
+                var sum = 0
+                for (line in rows) for (k in 0 until n) sum += line[first + 2 * k].toInt() and 0xFFFF
+                val value = (sum + n * n / 2) / (n * n)
                 row[x * 2] = value.toByte()
                 row[x * 2 + 1] = (value shr 8).toByte()
             }

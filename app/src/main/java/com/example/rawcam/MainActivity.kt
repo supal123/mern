@@ -31,7 +31,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var recordButton: Button
     private lateinit var fpsButton: Button
     private lateinit var sizeButton: Button
-    @Volatile private var half = true
+    @Volatile private var mode = Mode.HALF
+    private lateinit var frameBox: View
     private var frameNumber = 0 // camera thread only
 
     private lateinit var manager: CameraManager
@@ -75,9 +76,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         status = TextView(this).apply { setTextColor(Color.WHITE); setShadowLayer(4f, 0f, 0f, Color.BLACK); setPadding(32, 24, 32, 24) }
         recordButton = Button(this).apply { text = "REC"; isEnabled = false; setOnClickListener { toggle() } }
         fpsButton = Button(this).apply { text = "$fps fps"; setOnClickListener { cycleFps() } }
-        sizeButton = Button(this).apply { text = "HALF"; setOnClickListener { half = !half; text = if (half) "HALF" else "FULL" } }
+        sizeButton = Button(this).apply { text = mode.label; isAllCaps = false; setOnClickListener { mode = Mode.values()[(mode.ordinal + 1) % Mode.values().size]; text = mode.label; drawFrame() } }
         val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(sizeButton); addView(fpsButton); addView(recordButton) }
         root.addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        frameBox = View(this).apply { background = android.graphics.drawable.GradientDrawable().apply { setStroke(4, Color.YELLOW) } }
+        root.addView(frameBox, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
         root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
         root.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END))
         setContentView(root)
@@ -88,6 +91,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val ratio = rawSize.width.toFloat() / rawSize.height
             val w = minOf(root.width, (root.height * ratio).toInt())
             preview.layoutParams = FrameLayout.LayoutParams(w, (w / ratio).toInt(), Gravity.CENTER)
+            drawFrame()
         }
         val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(SurfaceHolder::class.java)
         val aspect = rawSize.width.toFloat() / rawSize.height
@@ -113,6 +117,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             return true
         }
         return false
+    }
+
+    /** Yellow box showing which part of the preview the chosen mode records. */
+    private fun drawFrame() {
+        if (!::rawSize.isInitialized) return
+        val width = preview.layoutParams.width
+        val height = preview.layoutParams.height
+        val window = mode.window(rawSize.width, rawSize.height)
+        val w = window?.let { width * it.width * it.factor / rawSize.width } ?: width
+        val h = window?.let { height * it.height * it.factor / rawSize.height } ?: height
+        frameBox.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
     }
 
     private fun cycleFps() {
@@ -156,7 +171,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 session = s
                 repeat(false)
                 recordButton.isEnabled = true
-                status.text = "v0.3  RAW ${rawSize.width} x ${rawSize.height}"
+                status.text = "v0.4  RAW ${rawSize.width} x ${rawSize.height}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) = show("This phone refused preview + RAW together.")
         }, Handler(Looper.getMainLooper()))
@@ -243,14 +258,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val folder = clip
         val rotation = dngRotation
         val number = ++frameNumber
-        val binned = half
+        val chosen = mode
         writer.execute {
             try {
                 if (saved.get() % 10 == 0 && StatFs(Environment.getExternalStorageDirectory().path).availableBytes < MIN_FREE_BYTES) {
                     runOnUiThread { stopRecording(); status.text = "Stopped: under 1 GB free" }
                     return@execute
                 }
-                save(image, result, folder, rotation, number, binned)
+                save(image, result, folder, rotation, number, chosen)
                 synchronized(saved) {
                     if (firstSaved == 0L || time < firstSaved) firstSaved = time
                     if (time > lastSaved) lastSaved = time
@@ -259,7 +274,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.3  Save failed: ${e.message}")
+                show("v0.4  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -267,7 +282,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun save(image: Image, result: TotalCaptureResult, folder: String, rotation: Int, number: Int, binned: Boolean) {
+    private fun save(image: Image, result: TotalCaptureResult, folder: String, rotation: Int, number: Int, chosen: Mode) {
+        val window = chosen.window(image.width, image.height)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, String.format(Locale.US, "frame_%06d.dng", number))
             put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
@@ -276,14 +292,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("cannot create file")
         try {
             contentResolver.openOutputStream(uri)!!.use { out ->
-                val creator = if (binned || useOwnWriter || chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) == null) null else try {
+                val creator = if (window != null || useOwnWriter || chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) == null) null else try {
                     DngCreator(chars, result)
                 } catch (e: RuntimeException) {
                     useOwnWriter = true
                     null
                 }
                 if (creator != null) creator.use { it.setOrientation(rotation); it.writeImage(out, image) }
-                else out.buffered(1 shl 20).let { SimpleDng.write(it, image, chars, result, rotation, binned); it.flush() }
+                else out.buffered(1 shl 20).let { SimpleDng.write(it, image, chars, result, rotation, window); it.flush() }
             }
         } catch (e: Exception) {
             contentResolver.delete(uri, null, null)
@@ -295,7 +311,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.3  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.4  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
