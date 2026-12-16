@@ -36,6 +36,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var frameNumber = 0 // camera thread only
     private var audio: AudioClip? = null // main thread only
     private lateinit var zipButton: Button
+    private lateinit var camButton: Button
+    private class Sensor(val id: String, val chars: CameraCharacteristics, val rawSize: Size, val label: String)
+    private val sensors = mutableListOf<Sensor>()
+    private var current = 0
     private var zipping = false // main thread only
     private val settings by lazy { getSharedPreferences("rawcam", MODE_PRIVATE) }
     private var times = java.util.concurrent.ConcurrentHashMap<Int, Long>()
@@ -83,7 +87,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         fpsButton = Button(this).apply { text = "$fps fps"; setOnClickListener { cycleFps() } }
         sizeButton = Button(this).apply { text = mode.label; isAllCaps = false; setOnClickListener { mode = Mode.values()[(mode.ordinal + 1) % Mode.values().size]; text = mode.label; drawFrame() } }
         zipButton = Button(this).apply { text = "ZIP"; isEnabled = settings.contains("lastClip"); setOnClickListener { zipLast() } }
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(sizeButton); addView(fpsButton); addView(recordButton); addView(zipButton) }
+        camButton = Button(this).apply { isAllCaps = false; isEnabled = false; setOnClickListener { nextSensor() } }
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(camButton); addView(sizeButton); addView(fpsButton); addView(recordButton); addView(zipButton) }
         root.addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         frameBox = View(this).apply { background = android.graphics.drawable.GradientDrawable().apply { setStroke(4, Color.YELLOW) } }
         root.addView(frameBox, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
@@ -91,38 +96,62 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         root.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END))
         setContentView(root)
 
-        if (!findRawCamera()) { status.text = "No back camera offers RAW to apps."; return }
+        findSensors()
+        if (sensors.isEmpty()) { status.text = "No camera offers RAW to apps."; return }
 
-        root.post {
-            val ratio = rawSize.width.toFloat() / rawSize.height
-            val w = minOf(root.width, (root.height * ratio).toInt())
-            preview.layoutParams = FrameLayout.LayoutParams(w, (w / ratio).toInt(), Gravity.CENTER)
-            drawFrame()
-        }
-        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(SurfaceHolder::class.java)
-        val aspect = rawSize.width.toFloat() / rawSize.height
-        val size = sizes.filter { it.width <= 1440 && Math.abs(it.width.toFloat() / it.height - aspect) < 0.02f }
-            .maxByOrNull { it.width } ?: sizes.first { it.width <= 1440 }
-        preview.holder.setFixedSize(size.width, size.height)
         preview.holder.addCallback(this)
+        root.post { useSensor(0) }
 
         val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (needed.isNotEmpty()) requestPermissions(needed.toTypedArray(), 1)
     }
 
-    private fun findRawCamera(): Boolean {
-        for (id in manager.cameraIdList) {
-            val c = manager.getCameraCharacteristics(id)
-            if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+    /** Every camera id that offers RAW, including ids that Xiaomi and others leave out of the public list. */
+    private fun findSensors() {
+        val seen = mutableSetOf<String>()
+        for (id in (manager.cameraIdList.toList() + (0..63).map { it.toString() }).distinct()) {
+            val c = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
             val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: continue
             if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW !in caps) continue
             val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
             val size = map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height } ?: continue
-            cameraId = id; chars = c; rawSize = size
-            return true
+            val facing = c.get(CameraCharacteristics.LENS_FACING)
+            val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+            // Some ids are aliases of the same sensor.
+            if (!seen.add("$facing $focal $size")) continue
+            val side = if (facing == CameraCharacteristics.LENS_FACING_FRONT) "Front" else "Back"
+            val megapixels = String.format(Locale.US, "%.0f", size.width * size.height / 1e6)
+            sensors.add(Sensor(id, c, size, "$side ${megapixels}MP\n${String.format(Locale.US, "%.1f", focal)}mm"))
         }
-        return false
+    }
+
+    private fun useSensor(index: Int) {
+        current = index
+        val sensor = sensors[index]
+        cameraId = sensor.id; chars = sensor.chars; rawSize = sensor.rawSize
+        useOwnWriter = false
+        camButton.text = sensor.label
+
+        val root = preview.parent as View
+        val aspect = rawSize.width.toFloat() / rawSize.height
+        val w = minOf(root.width, (root.height * aspect).toInt())
+        preview.layoutParams = FrameLayout.LayoutParams(w, (w / aspect).toInt(), Gravity.CENTER)
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(SurfaceHolder::class.java)
+        val size = sizes.filter { it.width <= 1440 && Math.abs(it.width.toFloat() / it.height - aspect) < 0.02f }
+            .maxByOrNull { it.width } ?: sizes.first { it.width <= 1440 }
+        preview.holder.setFixedSize(size.width, size.height)
+        drawFrame()
+        // Recreating the surface reopens the camera with the new preview size.
+        preview.visibility = View.GONE
+        preview.post { preview.visibility = View.VISIBLE }
+    }
+
+    private fun nextSensor() {
+        if (zipping || sensors.size < 2) return
+        camButton.isEnabled = false
+        closeCamera()
+        useSensor((current + 1) % sensors.size)
     }
 
     /** Yellow box showing which part of the preview the chosen mode records. */
@@ -150,7 +179,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) { if (surfaceReady) openCamera() }
 
     private fun openCamera() {
-        if (device != null || reader != null) return
+        if (device != null || reader != null || !::rawSize.isInitialized) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         if (writer.isShutdown) writer = Executors.newFixedThreadPool(WRITERS)
         held.set(0)
@@ -164,7 +193,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 startSession(d)
             }
             override fun onDisconnected(d: CameraDevice) = d.close()
-            override fun onError(d: CameraDevice, error: Int) { d.close(); show("Camera error $error") }
+            override fun onError(d: CameraDevice, error: Int) { d.close(); camButton.isEnabled = true; show("Camera error $error, try another camera") }
         }, Handler(Looper.getMainLooper()))
     }
 
@@ -177,9 +206,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 session = s
                 repeat(false)
                 recordButton.isEnabled = !zipping
-                status.text = "v0.6  RAW ${rawSize.width} x ${rawSize.height}"
+                camButton.isEnabled = sensors.size > 1
+                status.text = "v0.7  RAW ${rawSize.width} x ${rawSize.height}  |  camera ${current + 1} of ${sensors.size}"
             }
-            override fun onConfigureFailed(s: CameraCaptureSession) = show("This phone refused preview + RAW together.")
+            override fun onConfigureFailed(s: CameraCaptureSession) { camButton.isEnabled = true; show("This camera refused preview + RAW together.") }
         }, Handler(Looper.getMainLooper()))
     }
 
@@ -188,7 +218,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val request = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
         request.addTarget(preview.holder.surface)
         if (withRaw) request.addTarget(reader!!.surface)
-        request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        if (chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true)
+            request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         request.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
         if (withRaw && fps >= 24) {
             chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
@@ -224,10 +255,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             recordButton.text = "STOP"
             fpsButton.isEnabled = false
             sizeButton.isEnabled = false
+            camButton.isEnabled = false
             zipButton.isEnabled = false
             @Suppress("DEPRECATION")
             val degrees = when (windowManager.defaultDisplay.rotation) { Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0 }
-            val turn = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)!! - degrees + 360) % 360
+            val front = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            val turn = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)!! + (if (front) degrees else -degrees) + 360) % 360
             val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             audio = if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                 runCatching { AudioClip(this, name) }.getOrNull() else null
@@ -246,6 +279,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         recordButton.text = "REC"
         fpsButton.isEnabled = true
         sizeButton.isEnabled = true
+        camButton.isEnabled = sensors.size > 1
         audio?.stop(); audio = null
         camera.post {
             if (!recording) return@post
@@ -316,7 +350,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.6  Save failed: ${e.message}")
+                show("v0.7  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -353,7 +387,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.6  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.7  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
