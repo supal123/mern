@@ -35,6 +35,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var frameBox: View
     private var frameNumber = 0 // camera thread only
     private var audio: AudioClip? = null // main thread only
+    private lateinit var zipButton: Button
+    private var zipping = false // main thread only
+    private val settings by lazy { getSharedPreferences("rawcam", MODE_PRIVATE) }
     private var times = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
     private lateinit var manager: CameraManager
@@ -79,7 +82,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         recordButton = Button(this).apply { text = "REC"; isEnabled = false; setOnClickListener { toggle() } }
         fpsButton = Button(this).apply { text = "$fps fps"; setOnClickListener { cycleFps() } }
         sizeButton = Button(this).apply { text = mode.label; isAllCaps = false; setOnClickListener { mode = Mode.values()[(mode.ordinal + 1) % Mode.values().size]; text = mode.label; drawFrame() } }
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(sizeButton); addView(fpsButton); addView(recordButton) }
+        zipButton = Button(this).apply { text = "ZIP"; isEnabled = settings.contains("lastClip"); setOnClickListener { zipLast() } }
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(sizeButton); addView(fpsButton); addView(recordButton); addView(zipButton) }
         root.addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         frameBox = View(this).apply { background = android.graphics.drawable.GradientDrawable().apply { setStroke(4, Color.YELLOW) } }
         root.addView(frameBox, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
@@ -172,8 +176,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (device !== d) return
                 session = s
                 repeat(false)
-                recordButton.isEnabled = true
-                status.text = "v0.5  RAW ${rawSize.width} x ${rawSize.height}"
+                recordButton.isEnabled = !zipping
+                status.text = "v0.6  RAW ${rawSize.width} x ${rawSize.height}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) = show("This phone refused preview + RAW together.")
         }, Handler(Looper.getMainLooper()))
@@ -202,11 +206,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }, camera)
     }
 
+    private fun zipLast() {
+        val name = settings.getString("lastClip", null) ?: return
+        zipping = true
+        zipButton.isEnabled = false
+        recordButton.isEnabled = false
+        kotlin.concurrent.thread {
+            runCatching { zipClip(applicationContext, name) { show(it) } }
+                .onFailure { show("ZIP failed: ${it.message}") }
+            runOnUiThread { zipping = false; zipButton.isEnabled = true; recordButton.isEnabled = device != null }
+        }
+    }
+
     private fun toggle() {
+        if (zipping) return
         if (recordButton.text.toString() == "REC") {
             recordButton.text = "STOP"
             fpsButton.isEnabled = false
             sizeButton.isEnabled = false
+            zipButton.isEnabled = false
             @Suppress("DEPRECATION")
             val degrees = when (windowManager.defaultDisplay.rotation) { Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0 }
             val turn = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)!! - degrees + 360) % 360
@@ -242,7 +260,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val name = clip
         val saved = times
         // Give the writers time to finish the frames already queued.
-        camera.postDelayed({ saveFrameTimes(applicationContext, name, saved) }, 3000)
+        camera.postDelayed(object : Runnable {
+            override fun run() {
+                if (held.get() > 0) { camera.postDelayed(this, 1000); return }
+                saveFrameTimes(applicationContext, name, saved)
+                settings.edit().putString("lastClip", name).apply()
+                runOnUiThread { if (recordButton.text.toString() == "REC") zipButton.isEnabled = !zipping }
+            }
+        }, 3000)
     }
 
     private fun discardPending() {
@@ -291,7 +316,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.5  Save failed: ${e.message}")
+                show("v0.6  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -328,7 +353,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.5  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.6  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
