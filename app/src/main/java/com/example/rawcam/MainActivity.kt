@@ -1,0 +1,294 @@
+package com.example.rawcam
+
+import android.Manifest
+import android.app.Activity
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.ImageFormat
+import android.hardware.camera2.*
+import android.media.ExifInterface
+import android.media.Image
+import android.media.ImageReader
+import android.os.*
+import android.provider.MediaStore
+import android.util.Size
+import android.view.*
+import android.widget.*
+import java.text.SimpleDateFormat
+import java.util.*
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+private const val MAX_IMAGES = 10
+private const val MIN_FREE_BYTES = 1_000_000_000L
+
+class MainActivity : Activity(), SurfaceHolder.Callback {
+    private lateinit var preview: SurfaceView
+    private lateinit var status: TextView
+    private lateinit var recordButton: Button
+    private lateinit var fpsButton: Button
+
+    private lateinit var manager: CameraManager
+    private lateinit var chars: CameraCharacteristics
+    private lateinit var cameraId: String
+    private lateinit var rawSize: Size
+
+    private val cameraThread = HandlerThread("camera").apply { start() }
+    private val camera = Handler(cameraThread.looper)
+    private var writer = Executors.newSingleThreadExecutor()
+
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var reader: ImageReader? = null
+    private var surfaceReady = false
+
+    private val fpsChoices = intArrayOf(5, 10, 15, 24)
+    private var fps = 10
+
+    // Fields below are touched only on the camera thread, except the atomics.
+    private var recording = false
+    private var clip = ""
+    private var nextDue = 0L
+    private var dngRotation = ExifInterface.ORIENTATION_NORMAL
+    private val images = TreeMap<Long, Image>()
+    private val results = TreeMap<Long, TotalCaptureResult>()
+    private val held = AtomicInteger()
+    private val saved = AtomicInteger()
+    private val dropped = AtomicInteger()
+    @Volatile private var firstSaved = 0L
+    @Volatile private var lastSaved = 0L
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        manager = getSystemService(CameraManager::class.java)
+
+        val root = FrameLayout(this)
+        preview = SurfaceView(this)
+        status = TextView(this).apply { setTextColor(Color.WHITE); setShadowLayer(4f, 0f, 0f, Color.BLACK); setPadding(32, 24, 32, 24) }
+        recordButton = Button(this).apply { text = "REC"; isEnabled = false; setOnClickListener { toggle() } }
+        fpsButton = Button(this).apply { text = "$fps fps"; setOnClickListener { cycleFps() } }
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(fpsButton); addView(recordButton) }
+        root.addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        root.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END))
+        setContentView(root)
+
+        if (!findRawCamera()) { status.text = "No back camera offers RAW to apps."; return }
+
+        root.post {
+            val ratio = rawSize.width.toFloat() / rawSize.height
+            val w = minOf(root.width, (root.height * ratio).toInt())
+            preview.layoutParams = FrameLayout.LayoutParams(w, (w / ratio).toInt(), Gravity.CENTER)
+        }
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(SurfaceHolder::class.java)
+        val aspect = rawSize.width.toFloat() / rawSize.height
+        val size = sizes.filter { it.width <= 1440 && Math.abs(it.width.toFloat() / it.height - aspect) < 0.02f }
+            .maxByOrNull { it.width } ?: sizes.first { it.width <= 1440 }
+        preview.holder.setFixedSize(size.width, size.height)
+        preview.holder.addCallback(this)
+
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
+        }
+    }
+
+    private fun findRawCamera(): Boolean {
+        for (id in manager.cameraIdList) {
+            val c = manager.getCameraCharacteristics(id)
+            if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+            val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: continue
+            if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW !in caps) continue
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+            val size = map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height } ?: continue
+            cameraId = id; chars = c; rawSize = size
+            return true
+        }
+        return false
+    }
+
+    private fun cycleFps() {
+        fps = fpsChoices[(fpsChoices.indexOf(fps) + 1) % fpsChoices.size]
+        fpsButton.text = "$fps fps"
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true; openCamera() }
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+    override fun surfaceDestroyed(holder: SurfaceHolder) { surfaceReady = false; closeCamera() }
+    override fun onResume() { super.onResume(); if (surfaceReady) openCamera() }
+    override fun onPause() { closeCamera(); super.onPause() }
+    override fun onDestroy() { cameraThread.quitSafely(); super.onDestroy() }
+    override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) { if (surfaceReady) openCamera() }
+
+    private fun openCamera() {
+        if (device != null || reader != null) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        if (writer.isShutdown) writer = Executors.newSingleThreadExecutor()
+        held.set(0)
+        reader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, MAX_IMAGES).apply {
+            setOnImageAvailableListener({ onImage(it) }, camera)
+        }
+        manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+            override fun onOpened(d: CameraDevice) {
+                if (reader == null) { d.close(); return }
+                device = d
+                startSession(d)
+            }
+            override fun onDisconnected(d: CameraDevice) = d.close()
+            override fun onError(d: CameraDevice, error: Int) { d.close(); show("Camera error $error") }
+        }, Handler(Looper.getMainLooper()))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startSession(d: CameraDevice) {
+        val surfaces = listOf(preview.holder.surface, reader!!.surface)
+        d.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(s: CameraCaptureSession) {
+                if (device !== d) return
+                session = s
+                repeat(false)
+                recordButton.isEnabled = true
+                status.text = "RAW ${rawSize.width} x ${rawSize.height}"
+            }
+            override fun onConfigureFailed(s: CameraCaptureSession) = show("This phone refused preview + RAW together.")
+        }, Handler(Looper.getMainLooper()))
+    }
+
+    private fun repeat(withRaw: Boolean) {
+        val d = device ?: return
+        val request = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+        request.addTarget(preview.holder.surface)
+        if (withRaw) request.addTarget(reader!!.surface)
+        request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        request.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+        session?.setRepeatingRequest(request.build(), object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+                val time = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                if (!recording) return
+                results[time] = result
+                while (results.size > 60) results.pollFirstEntry()
+                pair(time)
+            }
+        }, camera)
+    }
+
+    private fun toggle() {
+        if (recordButton.text.toString() == "REC") {
+            recordButton.text = "STOP"
+            fpsButton.isEnabled = false
+            @Suppress("DEPRECATION")
+            val degrees = when (windowManager.defaultDisplay.rotation) { Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0 }
+            val turn = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)!! - degrees + 360) % 360
+            camera.post {
+                dngRotation = when (turn) { 90 -> ExifInterface.ORIENTATION_ROTATE_90; 180 -> ExifInterface.ORIENTATION_ROTATE_180; 270 -> ExifInterface.ORIENTATION_ROTATE_270; else -> ExifInterface.ORIENTATION_NORMAL }
+                clip = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                saved.set(0); dropped.set(0); firstSaved = 0; lastSaved = 0; nextDue = 0
+                recording = true
+                repeat(true)
+            }
+        } else stopRecording()
+    }
+
+    private fun stopRecording() {
+        recordButton.text = "REC"
+        fpsButton.isEnabled = true
+        camera.post {
+            if (!recording) return@post
+            recording = false
+            discardPending()
+            repeat(false)
+        }
+    }
+
+    private fun discardPending() {
+        images.values.forEach { it.close(); held.decrementAndGet() }
+        images.clear(); results.clear()
+    }
+
+    private fun onImage(r: ImageReader) {
+        val image = try { r.acquireNextImage() } catch (e: IllegalStateException) { null } ?: return
+        val time = image.timestamp
+        val interval = 1_000_000_000L / fps
+        // Skip frames that arrive faster than the chosen rate.
+        if (!recording || time < nextDue - interval / 8) { image.close(); return }
+        nextDue = if (nextDue == 0L || time - nextDue > interval) time + interval else nextDue + interval
+        if (held.get() >= MAX_IMAGES - 2) { image.close(); dropped.incrementAndGet(); report(); return }
+        held.incrementAndGet()
+        images[time] = image
+        while (images.size > 4) {
+            images.pollFirstEntry()!!.value.close(); held.decrementAndGet(); dropped.incrementAndGet()
+        }
+        pair(time)
+    }
+
+    private fun pair(time: Long) {
+        if (!images.containsKey(time) || !results.containsKey(time)) return
+        val image = images.remove(time)!!
+        val result = results.remove(time)!!
+        val folder = clip
+        val rotation = dngRotation
+        writer.execute {
+            try {
+                if (saved.get() % 10 == 0 && StatFs(Environment.getExternalStorageDirectory().path).availableBytes < MIN_FREE_BYTES) {
+                    runOnUiThread { stopRecording(); status.text = "Stopped: under 1 GB free" }
+                    return@execute
+                }
+                save(image, result, folder, rotation)
+                if (firstSaved == 0L) firstSaved = time
+                lastSaved = time
+                saved.incrementAndGet()
+                report()
+            } catch (e: Exception) {
+                dropped.incrementAndGet()
+                show("Save failed: ${e.message}")
+            } finally {
+                image.close()
+                held.decrementAndGet()
+            }
+        }
+    }
+
+    private fun save(image: Image, result: TotalCaptureResult, folder: String, rotation: Int) {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, String.format(Locale.US, "frame_%06d.dng", saved.get() + 1))
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/RawCam/$folder")
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("cannot create file")
+        try {
+            contentResolver.openOutputStream(uri)!!.use { out ->
+                DngCreator(chars, result).use { it.setOrientation(rotation); it.writeImage(out, image) }
+            }
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
+    }
+
+    private fun report() {
+        val n = saved.get()
+        val seconds = (lastSaved - firstSaved) / 1e9
+        val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
+        show("Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+    }
+
+    private fun show(text: String) = runOnUiThread { status.text = text }
+
+    private fun closeCamera() {
+        if (reader == null) return
+        recordButton.text = "REC"; recordButton.isEnabled = false; fpsButton.isEnabled = true
+        session?.close(); session = null
+        device?.close(); device = null
+        val old = reader!!
+        reader = null
+        camera.post { recording = false; discardPending() }
+        // Let queued frames finish before their buffers are freed.
+        val done = java.util.concurrent.CountDownLatch(1)
+        camera.post { writer.shutdown(); done.countDown() }
+        done.await(1, TimeUnit.SECONDS)
+        writer.awaitTermination(4, TimeUnit.SECONDS)
+        old.close()
+    }
+}
