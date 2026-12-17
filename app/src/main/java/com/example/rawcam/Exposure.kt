@@ -23,7 +23,8 @@ class ExposureBar(context: Context, private val changed: () -> Unit, zebraToggle
 
     private var isoChoices = listOf(100)
     private var shutterChoices = listOf(50)
-    private var supported = false
+    /** False when the camera does not list manual control; we still try it. */
+    var advertised = false; private set
     private var zebra = false
 
     private val modeButton = button("AUTO")
@@ -41,7 +42,7 @@ class ExposureBar(context: Context, private val changed: () -> Unit, zebraToggle
         addView(shutterText); addView(shutterBar, LayoutParams(0, -2, 1f))
         addView(zebraButton)
 
-        modeButton.setOnClickListener { if (supported) setManual(!manual) }
+        modeButton.setOnClickListener { setManual(!manual) }
         zebraButton.setOnClickListener {
             zebra = !zebra
             zebraButton.text = if (zebra) "ZEBRA ON" else "ZEBRA OFF"
@@ -64,15 +65,15 @@ class ExposureBar(context: Context, private val changed: () -> Unit, zebraToggle
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)!!
         val sensitivity = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val time = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        supported = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps && sensitivity != null && time != null
-        if (supported) {
-            isoChoices = (listOf(sensitivity!!.lower, sensitivity.upper) +
-                listOf(100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 12800))
-                .filter { it in sensitivity.lower..sensitivity.upper }.distinct().sorted()
-            shutterChoices = listOf(8000, 4000, 2000, 1000, 500, 250, 200, 125, 100, 60, 50, 48, 30, 25, 24, 15, 10, 8)
-                .filter { 1_000_000_000L / it >= time!!.lower && 1_000_000_000L / it <= time.upper }
-                .ifEmpty { listOf(50) }
-        }
+        advertised = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
+        val low = sensitivity?.lower ?: 100
+        val high = sensitivity?.upper ?: 3200
+        isoChoices = (listOf(low, high) +
+            listOf(100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 12800))
+            .filter { it in low..high }.distinct().sorted()
+        shutterChoices = listOf(8000, 4000, 2000, 1000, 500, 250, 200, 125, 100, 60, 50, 48, 30, 25, 24, 15, 10, 8)
+            .filter { time == null || 1_000_000_000L / it in time.lower..time.upper }
+            .ifEmpty { listOf(50) }
         isoBar.max = isoChoices.size - 1
         shutterBar.max = shutterChoices.size - 1
         setManual(false)
@@ -119,7 +120,8 @@ class Zebra(private val preview: SurfaceView, private val overlay: ImageView) {
             val next = this
             try {
                 PixelCopy.request(preview, frame, { result ->
-                    if (result == PixelCopy.SUCCESS && on) paint(frame)
+                    // Never leave old stripes on screen if a sample fails.
+                    if (result == PixelCopy.SUCCESS && on) paint(frame) else overlay.setImageBitmap(null)
                     main.postDelayed(next, 200)
                 }, main)
             } catch (e: IllegalArgumentException) {

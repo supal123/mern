@@ -34,6 +34,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var mode = Mode.HALF
     private lateinit var frameBox: View
     private var frameNumber = 0 // camera thread only
+    private var lastReadout = 0L // camera thread only
     private var audio: AudioClip? = null // main thread only
     private lateinit var zipButton: Button
     private lateinit var camButton: Button
@@ -218,7 +219,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 repeat(false)
                 recordButton.isEnabled = !zipping
                 camButton.isEnabled = sensors.size > 1
-                status.text = "v0.8  RAW ${rawSize.width} x ${rawSize.height}  |  camera ${current + 1} of ${sensors.size}"
+                status.text = "v0.9  RAW ${rawSize.width} x ${rawSize.height}  |  camera ${current + 1} of ${sensors.size}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) { camButton.isEnabled = true; show("This camera refused preview + RAW together.") }
         }, Handler(Looper.getMainLooper()))
@@ -252,6 +253,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (!exposure.manual) {
                     result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { exposure.autoIso = it }
                     result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exposure.autoNanos = it }
+                }
+                if (exposure.manual && !recording && time - lastReadout > 500_000_000L) {
+                    lastReadout = time
+                    val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                    val nanos = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                    val shutter = if (nanos != null && nanos > 0) "1/${Math.round(1e9 / nanos)}" else "?"
+                    val note = if (exposure.advertised) "" else "  (manual not listed by this camera)"
+                    show("v0.9  Camera is using ISO ${iso ?: "?"}, $shutter$note")
                 }
                 if (!recording) return
                 results[time] = result
@@ -374,7 +383,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.8  Save failed: ${e.message}")
+                show("v0.9  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -411,7 +420,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.8  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.9  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
