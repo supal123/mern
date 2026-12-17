@@ -458,6 +458,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         done.await(1, TimeUnit.SECONDS)
         writer.awaitTermination(4, TimeUnit.SECONDS)
         old.close()
-        meter?.close(); meter = null
+        // Close on the camera thread so a frame being read is not freed underneath it.
+        val oldMeter = meter
+        meter = null
+        camera.post { oldMeter?.close() }
     }
 }
