@@ -41,6 +41,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var exposure: ExposureBar
     private lateinit var overlay: ImageView
     private lateinit var zebra: Zebra
+    private var meter: ImageReader? = null // small frames for the zebra
+    @Volatile private var meterTurn = 0
+    @Volatile private var meterMirror = false
     private class Sensor(val id: String, val chars: CameraCharacteristics, val rawSize: Size, val label: String)
     private val sensors = mutableListOf<Sensor>()
     private var current = 0
@@ -97,7 +100,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         frameBox = View(this).apply { background = android.graphics.drawable.GradientDrawable().apply { setStroke(4, Color.YELLOW) } }
         root.addView(frameBox, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
         overlay = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_XY }
-        zebra = Zebra(preview, overlay)
+        zebra = Zebra(overlay)
         root.addView(overlay, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
         exposure = ExposureBar(this, { camera.post { runCatching { repeat(recording) } } }, { zebra.set(it) })
         root.addView(exposure, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
@@ -198,6 +201,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         reader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, MAX_IMAGES).apply {
             setOnImageAvailableListener({ onImage(it) }, camera)
         }
+        val aspect = rawSize.width.toFloat() / rawSize.height
+        val small = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(ImageFormat.YUV_420_888)
+        val pick = small.filter { it.width <= 640 && Math.abs(it.width.toFloat() / it.height - aspect) < 0.02f }
+            .maxByOrNull { it.width } ?: small.filter { it.width <= 640 }.maxByOrNull { it.width } ?: small.last()
+        @Suppress("DEPRECATION")
+        val degrees = when (windowManager.defaultDisplay.rotation) { Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0 }
+        meterMirror = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        meterTurn = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)!! + (if (meterMirror) degrees else -degrees) + 360) % 360
+        meter = ImageReader.newInstance(pick.width, pick.height, ImageFormat.YUV_420_888, 3).apply {
+            setOnImageAvailableListener({ source ->
+                val image = runCatching { source.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                image.use { zebra.frame(it, meterTurn, meterMirror) }
+            }, camera)
+        }
         manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) {
                 if (reader == null) { d.close(); return }
@@ -211,7 +228,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     @Suppress("DEPRECATION")
     private fun startSession(d: CameraDevice) {
-        val surfaces = listOf(preview.holder.surface, reader!!.surface)
+        val surfaces = listOf(preview.holder.surface, meter!!.surface, reader!!.surface)
         d.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {
                 if (device !== d) return
@@ -219,7 +236,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 repeat(false)
                 recordButton.isEnabled = !zipping
                 camButton.isEnabled = sensors.size > 1
-                status.text = "v0.9  RAW ${rawSize.width} x ${rawSize.height}  |  camera ${current + 1} of ${sensors.size}"
+                status.text = "v0.10  RAW ${rawSize.width} x ${rawSize.height}  |  camera ${current + 1} of ${sensors.size}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) { camButton.isEnabled = true; show("This camera refused preview + RAW together.") }
         }, Handler(Looper.getMainLooper()))
@@ -230,6 +247,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (session == null) return
         val request = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
         request.addTarget(preview.holder.surface)
+        request.addTarget(meter!!.surface)
         if (withRaw) request.addTarget(reader!!.surface)
         if (chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true)
             request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
@@ -260,7 +278,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     val nanos = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                     val shutter = if (nanos != null && nanos > 0) "1/${Math.round(1e9 / nanos)}" else "?"
                     val note = if (exposure.advertised) "" else "  (manual not listed by this camera)"
-                    show("v0.9  Camera is using ISO ${iso ?: "?"}, $shutter$note")
+                    show("v0.10  Camera is using ISO ${iso ?: "?"}, $shutter$note")
                 }
                 if (!recording) return
                 results[time] = result
@@ -383,7 +401,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.9  Save failed: ${e.message}")
+                show("v0.10  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -420,7 +438,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.9  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.10  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
@@ -440,5 +458,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         done.await(1, TimeUnit.SECONDS)
         writer.awaitTermination(4, TimeUnit.SECONDS)
         old.close()
+        meter?.close(); meter = null
     }
 }

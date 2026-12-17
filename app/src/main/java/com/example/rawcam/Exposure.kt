@@ -3,12 +3,10 @@ package com.example.rawcam
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
-import android.os.Handler
-import android.os.Looper
-import android.view.PixelCopy
-import android.view.SurfaceView
+import android.media.Image
 import android.view.View
 import android.widget.*
 
@@ -101,48 +99,39 @@ class ExposureBar(context: Context, private val changed: () -> Unit, zebraToggle
     }
 }
 
-/** Paints clipped highlights red and very dark areas blue, sampled from the preview a few times a second. */
-class Zebra(private val preview: SurfaceView, private val overlay: ImageView) {
-    private val main = Handler(Looper.getMainLooper())
-    private var on = false
-    private var running = false
+/** Paints overexposed areas red and very dark areas blue, using the brightness of live camera frames. */
+class Zebra(private val overlay: ImageView) {
+    @Volatile private var on = false
+    private var last = 0L // camera thread only
 
     fun set(enabled: Boolean) {
         on = enabled
-        if (!enabled) overlay.setImageBitmap(null) else if (!running) { running = true; main.post(tick) }
+        if (!enabled) overlay.setImageBitmap(null)
     }
 
-    private val tick = object : Runnable {
-        override fun run() {
-            if (!on) { running = false; return }
-            if (!preview.isShown || !preview.holder.surface.isValid || preview.width == 0) { main.postDelayed(this, 300); return }
-            val frame = Bitmap.createBitmap(320, maxOf(1, 320 * preview.height / preview.width), Bitmap.Config.ARGB_8888)
-            val next = this
-            try {
-                PixelCopy.request(preview, frame, { result ->
-                    // Never leave old stripes on screen if a sample fails.
-                    if (result == PixelCopy.SUCCESS && on) paint(frame) else overlay.setImageBitmap(null)
-                    main.postDelayed(next, 200)
-                }, main)
-            } catch (e: IllegalArgumentException) {
-                main.postDelayed(this, 300)
-            }
-        }
-    }
-
-    private fun paint(frame: Bitmap) {
-        val pixels = IntArray(frame.width * frame.height)
-        frame.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            val peak = maxOf(Color.red(p), Color.green(p), Color.blue(p))
-            val stripe = (i % frame.width + i / frame.width) % 6 < 3
-            pixels[i] = when {
-                peak >= 250 && stripe -> Color.RED
-                peak <= 16 && stripe -> Color.BLUE
+    /** Camera thread. The image is in sensor orientation; `turn` and `mirror` match it to the preview. */
+    fun frame(image: Image, turn: Int, mirror: Boolean) {
+        if (!on || image.timestamp - last < 100_000_000L) return
+        last = image.timestamp
+        val plane = image.planes[0]
+        val data = plane.buffer
+        val width = image.width
+        val height = image.height
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) for (x in 0 until width) {
+            val luma = data.get(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xFF
+            val stripe = (x + y) % 8 < 4
+            pixels[y * width + x] = when {
+                luma >= 240 && stripe -> Color.RED
+                luma <= 20 && stripe -> Color.BLUE
                 else -> Color.TRANSPARENT
             }
         }
-        overlay.setImageBitmap(Bitmap.createBitmap(pixels, frame.width, frame.height, Bitmap.Config.ARGB_8888))
+        var bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        if (turn != 0 || mirror) {
+            val matrix = Matrix().apply { postRotate(turn.toFloat()); if (mirror) postScale(-1f, 1f) }
+            bitmap = Bitmap.createBitmap(bitmap, 0, 0, width, height, matrix, false)
+        }
+        overlay.post { if (on) overlay.setImageBitmap(bitmap) }
     }
 }
