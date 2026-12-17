@@ -37,6 +37,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var audio: AudioClip? = null // main thread only
     private lateinit var zipButton: Button
     private lateinit var camButton: Button
+    private lateinit var exposure: ExposureBar
+    private lateinit var overlay: ImageView
+    private lateinit var zebra: Zebra
     private class Sensor(val id: String, val chars: CameraCharacteristics, val rawSize: Size, val label: String)
     private val sensors = mutableListOf<Sensor>()
     private var current = 0
@@ -92,6 +95,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         root.addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         frameBox = View(this).apply { background = android.graphics.drawable.GradientDrawable().apply { setStroke(4, Color.YELLOW) } }
         root.addView(frameBox, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
+        overlay = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_XY }
+        zebra = Zebra(preview, overlay)
+        root.addView(overlay, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
+        exposure = ExposureBar(this, { camera.post { runCatching { repeat(recording) } } }, { zebra.set(it) })
+        root.addView(exposure, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
         root.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END))
         setContentView(root)
@@ -137,6 +145,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val aspect = rawSize.width.toFloat() / rawSize.height
         val w = minOf(root.width, (root.height * aspect).toInt())
         preview.layoutParams = FrameLayout.LayoutParams(w, (w / aspect).toInt(), Gravity.CENTER)
+        overlay.layoutParams = FrameLayout.LayoutParams(w, (w / aspect).toInt(), Gravity.CENTER)
+        overlay.setImageBitmap(null)
+        exposure.setCamera(chars)
         val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(SurfaceHolder::class.java)
         val size = sizes.filter { it.width <= 1440 && Math.abs(it.width.toFloat() / it.height - aspect) < 0.02f }
             .maxByOrNull { it.width } ?: sizes.first { it.width <= 1440 }
@@ -207,7 +218,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 repeat(false)
                 recordButton.isEnabled = !zipping
                 camButton.isEnabled = sensors.size > 1
-                status.text = "v0.7  RAW ${rawSize.width} x ${rawSize.height}  |  camera ${current + 1} of ${sensors.size}"
+                status.text = "v0.8  RAW ${rawSize.width} x ${rawSize.height}  |  camera ${current + 1} of ${sensors.size}"
             }
             override fun onConfigureFailed(s: CameraCaptureSession) { camButton.isEnabled = true; show("This camera refused preview + RAW together.") }
         }, Handler(Looper.getMainLooper()))
@@ -215,6 +226,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun repeat(withRaw: Boolean) {
         val d = device ?: return
+        if (session == null) return
         val request = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
         request.addTarget(preview.holder.surface)
         if (withRaw) request.addTarget(reader!!.surface)
@@ -226,9 +238,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 ?.filter { it.lower >= fps }?.minByOrNull { it.upper }
                 ?.let { request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
+        if (exposure.manual) {
+            // A shutter longer than one frame would slow the recording down.
+            val time = if (withRaw) minOf(exposure.exposureNanos, 1_000_000_000L / fps) else exposure.exposureNanos
+            request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            request.set(CaptureRequest.SENSOR_SENSITIVITY, exposure.iso)
+            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, time)
+            request.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(time, 33_333_333L))
+        }
         session?.setRepeatingRequest(request.build(), object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                 val time = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                if (!exposure.manual) {
+                    result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { exposure.autoIso = it }
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exposure.autoNanos = it }
+                }
                 if (!recording) return
                 results[time] = result
                 while (results.size > 60) results.pollFirstEntry()
@@ -350,7 +374,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 report()
             } catch (e: Exception) {
                 dropped.incrementAndGet()
-                show("v0.7  Save failed: ${e.message}")
+                show("v0.8  Save failed: ${e.message}")
             } finally {
                 image.close()
                 held.decrementAndGet()
@@ -387,7 +411,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val n = saved.get()
         val seconds = (lastSaved - firstSaved) / 1e9
         val real = if (n > 1 && seconds > 0) String.format(Locale.US, "%.1f", (n - 1) / seconds) else "-"
-        show("v0.7  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
+        show("v0.8  Saved $n  |  dropped ${dropped.get()}  |  real $real fps")
     }
 
     private fun show(text: String) = runOnUiThread { status.text = text }
